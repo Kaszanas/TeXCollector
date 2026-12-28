@@ -6,13 +6,15 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 
 use crate::commands::CommandKind;
+use crate::resolve::{file_name, find_file};
 use crate::scanner::{find_commands, find_comments, find_control, Command};
 
 /// Read `input_path` and replace every `\input` and `\include` in it with the
 /// content of the referenced file, recursively.
 ///
-/// Paths are resolved from the directory of `input_path`, as LaTeX does when
-/// it is run there. Files that aren't found are left as commands.
+/// Paths are resolved from the directory of `input_path`, then from the
+/// directory of the file containing the command. Files that aren't found are
+/// left as commands.
 pub fn expand_file(input_path: &Path, keep_comments: bool) -> Result<Vec<u8>> {
     let root_dir = input_path
         .parent()
@@ -53,17 +55,18 @@ impl Expander<'_> {
         let source = prepare(&bytes, self.keep_comments);
 
         self.open_files.push(identity);
-        let expanded = self.expand_source(&source);
+        let source_dir = path.parent().unwrap_or(self.root_dir);
+        let expanded = self.expand_source(&source, source_dir);
         self.open_files.pop();
         expanded
     }
 
-    fn expand_source(&mut self, source: &[u8]) -> Result<Vec<u8>> {
+    fn expand_source(&mut self, source: &[u8], source_dir: &Path) -> Result<Vec<u8>> {
         let mut output = Vec::with_capacity(source.len());
         let mut copied_until = 0;
         for command in find_commands(source) {
             let rest = &source[command.range.end..];
-            let Some(replacement) = self.replacement(&command, source, rest)? else {
+            let Some(replacement) = self.replacement(&command, source, source_dir, rest)? else {
                 continue;
             };
             append(&mut output, &source[copied_until..command.range.start]);
@@ -79,6 +82,7 @@ impl Expander<'_> {
         &mut self,
         command: &Command,
         source: &[u8],
+        source_dir: &Path,
         rest: &[u8],
     ) -> Result<Option<Vec<u8>>> {
         let argument = command.argument_text(source);
@@ -89,7 +93,7 @@ impl Expander<'_> {
                 Ok(None)
             }
             CommandKind::Input => {
-                let Some(path) = self.find(&argument) else {
+                let Some(path) = self.find(&argument, source_dir) else {
                     return Ok(None);
                 };
                 Ok(Some(join(self.expand(&path)?, rest)))
@@ -103,7 +107,7 @@ impl Expander<'_> {
                     // LaTeX still starts a new page for a file it skips.
                     return Ok(Some(join(b"\\clearpage".to_vec(), rest)));
                 }
-                let Some(path) = self.find(&argument) else {
+                let Some(path) = self.find(&argument, source_dir) else {
                     return Ok(None);
                 };
                 let mut content = b"\\clearpage\n".to_vec();
@@ -115,20 +119,16 @@ impl Expander<'_> {
         }
     }
 
-    fn find(&self, argument: &[u8]) -> Option<PathBuf> {
+    fn find(&self, argument: &[u8], source_dir: &Path) -> Option<PathBuf> {
         let written = String::from_utf8_lossy(argument);
-        // LaTeX accepts quoted names and escaped underscores.
-        let name = written.trim_matches('"').replace(r"\_", "_");
+        let name = file_name(&written);
         let with_extension = format!("{name}.tex");
         let candidates = if name.ends_with(".tex") {
             [name, with_extension]
         } else {
             [with_extension, name]
         };
-        let found = candidates
-            .iter()
-            .map(|candidate| self.root_dir.join(candidate))
-            .find(|path| path.is_file());
+        let found = find_file(self.root_dir, source_dir, &candidates);
         if found.is_none() {
             log::warn!("[expand] file not found, leaving command as-is: {written}");
         }
