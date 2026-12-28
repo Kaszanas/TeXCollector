@@ -11,7 +11,6 @@ repository = "https://github.com/Kaszanas/TeXCollector"
 [dependencies]
 anyhow = "1.0.103"
 clap = { version = "4.6.1", features = ["derive"] }
-regex = "1.12.4"
 simple_logger = "5.2.0"
 log = "0.4.33"
 
