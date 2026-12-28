@@ -5,7 +5,7 @@
 //! file. The file is copied into the output directory instead, and the path in
 //! the command is rewritten to match.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -20,18 +20,27 @@ pub fn save_to_file(output: &[u8], path: &Path) -> Result<()> {
     fs::write(path, output).with_context(|| format!("failed to write {}", path.display()))
 }
 
-/// Copy the files `article` references into `output_dir` and return its text
-/// with the paths rewritten. Only the path in a command changes.
+/// Copy the files `article` references next to `output_path`, where its text
+/// will be saved, and return the text with the paths rewritten. Only the path
+/// in a command changes.
 ///
 /// `root_dir` is the directory of the article's main file.
-pub fn collect_files(article: &Article, root_dir: &Path, output_dir: &Path) -> Vec<u8> {
+pub fn collect_files(article: &Article, root_dir: &Path, output_path: &Path) -> Vec<u8> {
     let mut collector = Collector {
         root_dir,
-        output_dir,
+        output_dir: output_path.parent().unwrap_or(Path::new("")),
         graphics_dirs: vec![String::new()],
-        copied: 0,
+        destinations: HashMap::new(),
         scanned: HashSet::new(),
     };
+    // The collected article itself is saved under these names.
+    for own_file in [output_path.to_path_buf(), output_path.with_extension("bbl")] {
+        if let Some(name) = own_file.file_name() {
+            collector.claim(name.to_string_lossy().into_owned(), &own_file);
+        }
+    }
+    let own_files = collector.destinations.len();
+
     let source = &article.text;
     let mut output = Vec::with_capacity(source.len());
     let mut copied_until = 0;
@@ -43,14 +52,21 @@ pub fn collect_files(article: &Article, root_dir: &Path, output_dir: &Path) -> V
 
         let replacement = match command.known.kind {
             CommandKind::GraphicsPath => Some(collector.set_graphics_path(&argument)),
-            CommandKind::Graphic => {
-                let relocated = collector.relocate_graphic(&argument, source_dir, extensions);
+            CommandKind::Graphic | CommandKind::OtherFile => {
+                let relocated = if command.known.kind == CommandKind::Graphic {
+                    collector.relocate_graphic(&argument, source_dir, extensions)
+                } else {
+                    collector.relocate(&argument, source_dir, extensions, &[String::new()])
+                };
                 if relocated.is_none() {
                     log::warn!("[collect] file not found, leaving path as-is: {argument}");
                 }
                 relocated
             }
-            CommandKind::Class | CommandKind::Package | CommandKind::Bibliography => {
+            CommandKind::Class
+            | CommandKind::Package
+            | CommandKind::Bibliography
+            | CommandKind::BibliographyStyle => {
                 Some(collector.relocate_list(&argument, source_dir, extensions))
             }
             _ => None,
@@ -62,7 +78,8 @@ pub fn collect_files(article: &Article, root_dir: &Path, output_dir: &Path) -> V
         }
     }
     output.extend(&source[copied_until..]);
-    log::info!("[collect] Copied {} file(s).", collector.copied);
+    let copied = collector.destinations.len() - own_files;
+    log::info!("[collect] Copied {copied} file(s).");
     output
 }
 
@@ -85,7 +102,9 @@ struct Collector<'a> {
     output_dir: &'a Path,
     /// Prefixes tried for graphics: none, then those set by `\graphicspath`.
     graphics_dirs: Vec<String>,
-    copied: usize,
+    /// Which file each path in the bundle is taken from. The keys are in
+    /// lowercase, because some file systems ignore case.
+    destinations: HashMap<String, PathBuf>,
     /// Local classes and packages whose dependencies were already collected.
     scanned: HashSet<PathBuf>,
 }
@@ -122,10 +141,11 @@ impl Collector<'_> {
         let (source, candidate) = find_file(self.root_dir, source_dir, &candidates)?;
 
         let destination = destination(&source, candidate, self.root_dir);
+        let destination = self.claim(destination, &source);
         if !copy(&source, &self.output_dir.join(&destination)) {
+            self.destinations.remove(&destination.to_lowercase());
             return None;
         }
-        self.copied += 1;
         if source
             .extension()
             .is_some_and(|ext| ext == "cls" || ext == "sty")
@@ -148,6 +168,21 @@ impl Collector<'_> {
             path = format!("\"{path}\"");
         }
         Some(path)
+    }
+
+    /// Reserve a path in the bundle for `source`. If another file has it
+    /// already, a number is added to the name.
+    fn claim(&mut self, wanted: String, source: &Path) -> String {
+        let source = normalize(source);
+        let mut path = wanted.clone();
+        for number in 2.. {
+            let owner = self.destinations.entry(path.to_lowercase());
+            if *owner.or_insert_with(|| source.clone()) == source {
+                break;
+            }
+            path = numbered(&wanted, number);
+        }
+        path
     }
 
     fn relocate_graphic(
@@ -248,6 +283,15 @@ fn destination(source: &Path, written: &str, root_dir: &Path) -> String {
     names.join("/")
 }
 
+/// Add a number to a file name: `a/plot.png` becomes `a/plot-2.png`.
+fn numbered(path: &str, number: usize) -> String {
+    let name_start = path.rfind('/').map_or(0, |slash| slash + 1);
+    let stem_end = path[name_start..]
+        .rfind('.')
+        .map_or(path.len(), |dot| name_start + dot);
+    format!("{}-{number}{}", &path[..stem_end], &path[stem_end..])
+}
+
 /// Resolve `.` and `..` without accessing the file system.
 fn normalize(path: &Path) -> PathBuf {
     let mut normalized = PathBuf::new();
@@ -265,6 +309,12 @@ fn normalize(path: &Path) -> PathBuf {
 
 /// Copy a file, creating the directories it needs. Logs a warning on failure.
 fn copy(source: &Path, destination: &Path) -> bool {
+    // Copying a file onto itself would empty it.
+    if let (Ok(from), Ok(to)) = (fs::canonicalize(source), fs::canonicalize(destination)) {
+        if from == to {
+            return true;
+        }
+    }
     let result = destination
         .parent()
         .map_or(Ok(()), fs::create_dir_all)
@@ -303,7 +353,11 @@ mod filesystem_tests {
         fn collect_from(&self, source_dir: &str, source: &str) -> String {
             let article = Article::new(source.as_bytes(), &self.0.path().join(source_dir));
             let root_dir = self.0.path().join("pre_print");
-            let output = collect_files(&article, &root_dir, &self.0.path().join("output"));
+            let output = collect_files(
+                &article,
+                &root_dir,
+                &self.0.path().join("output/collected.tex"),
+            );
             String::from_utf8(output).unwrap()
         }
 
@@ -450,6 +504,77 @@ mod filesystem_tests {
     }
 
     #[test]
+    fn other_referenced_files_are_copied() {
+        let files = [
+            "shared/refs.bib",
+            "shared/style.bst",
+            "shared/code.py",
+            "shared/notes.txt",
+            "shared/pages.pdf",
+        ];
+        let project = Project::new(&files);
+        assert_eq!(
+            project.collect(
+                r"\addbibresource{../shared/refs.bib}
+                \bibliographystyle{../shared/style}
+                \lstinputlisting[language=Python]{../shared/code.py}
+                \inputminted{python}{../shared/code.py}
+                \verbatiminput{../shared/notes.txt}
+                \includepdf[pages=-]{../shared/pages}"
+            ),
+            r"\addbibresource{shared/refs.bib}
+                \bibliographystyle{shared/style}
+                \lstinputlisting[language=Python]{shared/code.py}
+                \inputminted{python}{shared/code.py}
+                \verbatiminput{shared/notes.txt}
+                \includepdf[pages=-]{shared/pages}"
+        );
+        for name in files {
+            assert_eq!(project.collected(name), name);
+        }
+    }
+
+    #[test]
+    fn files_that_would_collide_get_distinct_names() {
+        let project = Project::new(&["figures/a.png", "pre_print/figures/a.png"]);
+        assert_eq!(
+            project.collect(
+                r"\includegraphics{../figures/a.png}\includegraphics{figures/a}\includegraphics{../figures/a}"
+            ),
+            r"\includegraphics{figures/a.png}\includegraphics{figures/a-2}\includegraphics{figures/a}"
+        );
+        assert_eq!(project.collected("figures/a.png"), "figures/a.png");
+        assert_eq!(
+            project.collected("figures/a-2.png"),
+            "pre_print/figures/a.png"
+        );
+    }
+
+    #[test]
+    fn collected_article_keeps_its_own_name() {
+        let project = Project::new(&["pre_print/collected.tex"]);
+        assert_eq!(
+            project.collect(r"\lstinputlisting{collected.tex}"),
+            r"\lstinputlisting{collected-2.tex}"
+        );
+    }
+
+    #[test]
+    fn file_already_in_place_is_not_copied_onto_itself() {
+        let project = Project::new(&["figures/a.png"]);
+        let root = project.0.path();
+        let root_dir = root.join("pre_print");
+        let article = Article::new(br"\includegraphics{../figures/a.png}", &root_dir);
+
+        // With the project itself as output, the figure maps onto itself.
+        let output = collect_files(&article, &root_dir, &root.join("collected.tex"));
+
+        assert_eq!(output, br"\includegraphics{figures/a.png}");
+        let figure = fs::read_to_string(root.join("figures/a.png")).unwrap();
+        assert_eq!(figure, "figures/a.png");
+    }
+
+    #[test]
     fn compiled_bibliography_is_renamed_to_match_the_output() {
         let project = Project::new(&["pre_print/main.bbl", "output/.keep"]);
         copy_compiled_bibliography(
@@ -471,7 +596,7 @@ mod text_tests {
         let output_dir = Path::new("does-not-exist-either");
         let article = Article::new(source.as_bytes(), root_dir);
 
-        let output = collect_files(&article, root_dir, output_dir);
+        let output = collect_files(&article, root_dir, &output_dir.join("collected.tex"));
 
         assert_eq!(String::from_utf8(output).unwrap(), source);
         assert!(!output_dir.exists());
@@ -498,6 +623,12 @@ mod text_tests {
         unchanged("");
         unchanged("Plain text, 100\\% ünïcode \\\\ and \\emph{markup}.\n");
         unchanged(r"\includegraphicsx{a.png} \bibliographystyle{IEEEtran}");
+    }
+
+    #[test]
+    fn numbers_are_added_before_the_extension() {
+        assert_eq!(numbered("a.b/plot.png", 2), "a.b/plot-2.png");
+        assert_eq!(numbered("a.b/Makefile", 3), "a.b/Makefile-3");
     }
 
     #[test]
