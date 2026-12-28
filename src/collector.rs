@@ -5,6 +5,7 @@
 //! file. The file is copied into the output directory instead, and the path in
 //! the command is rewritten to match.
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -29,6 +30,7 @@ pub fn collect_files(article: &Article, root_dir: &Path, output_dir: &Path) -> V
         output_dir,
         graphics_dirs: vec![String::new()],
         copied: 0,
+        scanned: HashSet::new(),
     };
     let source = &article.text;
     let mut output = Vec::with_capacity(source.len());
@@ -48,11 +50,7 @@ pub fn collect_files(article: &Article, root_dir: &Path, output_dir: &Path) -> V
                 }
                 relocated
             }
-            CommandKind::Package => {
-                collector.copy_packages(&argument);
-                None
-            }
-            CommandKind::Bibliography => {
+            CommandKind::Class | CommandKind::Package | CommandKind::Bibliography => {
                 Some(collector.relocate_list(&argument, source_dir, extensions))
             }
             _ => None,
@@ -88,6 +86,8 @@ struct Collector<'a> {
     /// Prefixes tried for graphics: none, then those set by `\graphicspath`.
     graphics_dirs: Vec<String>,
     copied: usize,
+    /// Local classes and packages whose dependencies were already collected.
+    scanned: HashSet<PathBuf>,
 }
 
 impl Collector<'_> {
@@ -104,10 +104,19 @@ impl Collector<'_> {
     ) -> Option<String> {
         let name = file_name(written);
         let mut candidates = Vec::new();
+        let has_extension = extensions
+            .iter()
+            .any(|extension| name.ends_with(&format!(".{extension}")));
         for prefix in prefixes {
-            candidates.push(format!("{prefix}{name}"));
+            let path = format!("{prefix}{name}");
+            if has_extension {
+                candidates.push(path.clone());
+            }
             for extension in extensions {
-                candidates.push(format!("{prefix}{name}.{extension}"));
+                candidates.push(format!("{path}.{extension}"));
+            }
+            if !has_extension {
+                candidates.push(path);
             }
         }
         let (source, candidate) = find_file(self.root_dir, source_dir, &candidates)?;
@@ -117,6 +126,12 @@ impl Collector<'_> {
             return None;
         }
         self.copied += 1;
+        if source
+            .extension()
+            .is_some_and(|ext| ext == "cls" || ext == "sty")
+        {
+            self.collect_dependencies(&source);
+        }
 
         let mut path = destination;
         let complete = prefixes
@@ -179,13 +194,34 @@ impl Collector<'_> {
             .collect()
     }
 
-    /// Copy any local `.sty` file that lives alongside the main .tex file.
-    /// Package names don't encode a path, so no text rewriting is needed.
-    fn copy_packages(&mut self, names: &str) {
-        for name in names.split(',') {
-            let source = self.root_dir.join(format!("{}.sty", name.trim()));
-            if let (true, Some(file_name)) = (source.is_file(), source.file_name()) {
-                self.copied += usize::from(copy(&source, &self.output_dir.join(file_name)));
+    /// Collect the files that a local class or package loads itself.
+    ///
+    /// These files are copied unchanged, so a path in them can't be rewritten.
+    fn collect_dependencies(&mut self, style_file: &Path) {
+        if !self.scanned.insert(normalize(style_file)) {
+            return;
+        }
+        let Ok(source) = fs::read(style_file) else {
+            return;
+        };
+        let source_dir = style_file.parent().unwrap_or(self.root_dir);
+        for command in find_commands(&source) {
+            if !matches!(
+                command.known.kind,
+                CommandKind::Class
+                    | CommandKind::Package
+                    | CommandKind::Input
+                    | CommandKind::Graphic
+            ) {
+                continue;
+            }
+            let written = command.argument_text(&source);
+            let written = String::from_utf8_lossy(&written);
+            if self.relocate_list(&written, source_dir, command.known.extensions) != written {
+                log::warn!(
+                    "[collect] {} refers to {written}, which has another path in the output",
+                    style_file.display()
+                );
             }
         }
     }
@@ -355,11 +391,51 @@ mod filesystem_tests {
     }
 
     #[test]
-    fn local_packages_are_copied() {
-        let project = Project::new(&["pre_print/arxiv.sty"]);
-        let source = r"\usepackage{url, arxiv}";
-        assert_eq!(project.collect(source), source);
+    fn local_classes_and_packages_are_copied() {
+        // The two examples from issue #9.
+        let project = Project::new(&["pre_print/arxiv.sty", "pre_print/wlscirep.cls"]);
+        for source in [
+            r"\documentclass{article} \usepackage{url, arxiv}",
+            r"\documentclass[fleqn,10pt]{wlscirep}",
+        ] {
+            assert_eq!(project.collect(source), source);
+        }
         assert!(!project.collected("arxiv.sty").is_empty());
+        assert!(!project.collected("wlscirep.cls").is_empty());
+        let files = fs::read_dir(project.0.path().join("output")).unwrap();
+        assert_eq!(files.count(), 2, "nothing else is copied");
+    }
+
+    #[test]
+    fn classes_and_packages_in_other_directories_are_relocated() {
+        let project = Project::new(&["styles/journal.cls", "styles/a.sty", "styles/b.sty"]);
+        assert_eq!(
+            project.collect(
+                "\\documentclass{../styles/journal}\n\\usepackage{../styles/a,\n  ../styles/b}"
+            ),
+            "\\documentclass{styles/journal}\n\\usepackage{styles/a,\n  styles/b}"
+        );
+        assert!(!project.collected("styles/b.sty").is_empty());
+    }
+
+    #[test]
+    fn dependencies_of_local_classes_and_packages_are_copied() {
+        let project = Project::new(&["pre_print/c.sty", "pre_print/logo.pdf"]);
+        let write = |name: &str, content: &str| {
+            fs::write(project.0.path().join("pre_print").join(name), content).unwrap();
+        };
+        write("a.cls", r"\LoadClass{article} \RequirePackage{b}");
+        // Packages that load each other must not loop forever.
+        write(
+            "b.sty",
+            r"\RequirePackage{c, b, url} \includegraphics{logo}",
+        );
+
+        project.collect(r"\documentclass{a}");
+
+        for name in ["a.cls", "b.sty", "c.sty", "logo.pdf"] {
+            assert!(!project.collected(name).is_empty(), "{name} is missing");
+        }
     }
 
     #[test]
@@ -404,7 +480,7 @@ mod text_tests {
     #[test]
     fn missing_files_leave_commands_as_is() {
         unchanged(r"\includegraphics[width=\linewidth]{../figures/a.png}");
-        unchanged(r"\usepackage[utf8]{inputenc}");
+        unchanged(r"\documentclass[a4paper]{article} \usepackage[utf8]{inputenc}");
         unchanged(r"\bibliography{IEEEabrv,../sources.bib}");
     }
 
