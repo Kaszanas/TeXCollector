@@ -17,7 +17,8 @@ fn main() -> Result<()> {
 
     // Inline what can be inlined, then copy the other files the article needs:
     let article = expand_file(&resolved.input_path, args.keep_comments)?;
-    let collected = collector::collect_files(&article, &resolved.input_dir, &resolved.output_dir);
+    let collected =
+        collector::collect_files(&article, &resolved.input_dir, &resolved.output_file_path);
     collector::copy_compiled_bibliography(&resolved.input_path, &resolved.output_file_path);
 
     // Finally, save the expanded LaTeX file to the output path:
