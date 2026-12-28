@@ -1,8 +1,8 @@
 # Arguments:
-ARG RUST_VERSION=1.72.0
+ARG RUST_VERSION=1.96
 ARG APP_NAME=texcollector
 
-FROM rust:${RUST_VERSION}-slim-bullseye AS build
+FROM rust:${RUST_VERSION}-slim-bookworm AS build
 
 ARG APP_NAME
 WORKDIR /app
@@ -31,12 +31,12 @@ EOF
 # image from the build stage where the necessary files are copied from the build
 # stage.
 #
-# The example below uses the debian bullseye image as the foundation for running the app.
-# By specifying the "bullseye-slim" tag, it will also use whatever happens to be the
+# The example below uses the debian bookworm image as the foundation for running the app.
+# By specifying the "bookworm-slim" tag, it will also use whatever happens to be the
 # most recent version of that tag when you build your Dockerfile. If
 # reproducability is important, consider using a digest
 # (e.g., debian@sha256:ac707220fbd7b67fc19b112cee8170b41a9e97f703f588b2cdbbcdcecdd8af57).
-FROM debian:bullseye-slim AS final
+FROM debian:bookworm-slim AS final
 
 # Create a non-privileged user that the app will run under.
 # See https://docs.docker.com/go/dockerfile-user-best-practices/

@@ -229,22 +229,16 @@ pub fn copy_bibliography(tex_source: &str, input_path: &Path, output_path: &Path
     rewritten.into_owned()
 }
 
+/// Tests that create, read or copy files.
 #[cfg(test)]
-mod tests {
+mod filesystem_tests {
     use super::*;
-    use std::fs;
-
-    fn temp_dir(name: &str) -> std::path::PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("texcollector_test_{name}_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
+    use tempfile::tempdir;
 
     #[test]
     fn relocate_strips_leading_parent_dirs_and_copies_file() {
-        let root = temp_dir("relocate_basic");
+        let temp = tempdir().unwrap();
+        let root = temp.path();
         let input_dir = root.join("input");
         let output_dir = root.join("output");
         fs::create_dir_all(&input_dir).unwrap();
@@ -263,7 +257,8 @@ mod tests {
 
     #[test]
     fn relocate_unescapes_underscore_for_filesystem_lookup_only() {
-        let root = temp_dir("relocate_escape");
+        let temp = tempdir().unwrap();
+        let root = temp.path();
         let input_dir = root.join("input");
         let output_dir = root.join("output");
         fs::create_dir_all(&input_dir).unwrap();
@@ -279,7 +274,8 @@ mod tests {
 
     #[test]
     fn relocate_returns_none_when_source_missing() {
-        let root = temp_dir("relocate_missing");
+        let temp = tempdir().unwrap();
+        let root = temp.path();
         let input_dir = root.join("input");
         let output_dir = root.join("output");
         fs::create_dir_all(&input_dir).unwrap();
@@ -292,7 +288,8 @@ mod tests {
 
     #[test]
     fn collect_media_files_rewrites_paths_and_copies() {
-        let root = temp_dir("media");
+        let temp = tempdir().unwrap();
+        let root = temp.path();
         let input_dir = root.join("input");
         let output_dir = root.join("output");
         fs::create_dir_all(&input_dir).unwrap();
@@ -313,7 +310,8 @@ mod tests {
 
     #[test]
     fn copy_local_packages_copies_matching_sty_files() {
-        let root = temp_dir("packages");
+        let temp = tempdir().unwrap();
+        let root = temp.path();
         let input_dir = root.join("input");
         let output_dir = root.join("output");
         fs::create_dir_all(&input_dir).unwrap();
@@ -329,7 +327,8 @@ mod tests {
 
     #[test]
     fn copy_bibliography_rewrites_bib_path_and_copies_bbl() {
-        let root = temp_dir("bib");
+        let temp = tempdir().unwrap();
+        let root = temp.path();
         let input_dir = root.join("input");
         let output_dir = root.join("output");
         fs::create_dir_all(&input_dir).unwrap();
@@ -348,5 +347,38 @@ mod tests {
         assert_eq!(rewritten, r"\bibliography{sources}");
         assert!(output_dir.join("sources.bib").is_file());
         assert!(output_dir.join("collected.bbl").is_file());
+    }
+}
+
+/// Tests of the text handling alone. The directories don't exist, so nothing
+/// is found or copied.
+#[cfg(test)]
+mod text_tests {
+    use super::*;
+
+    fn unchanged_by_all_collectors(source: &str) {
+        let input = Path::new("does-not-exist/main.tex");
+        let output = Path::new("does-not-exist-either/collected.tex");
+        let input_dir = input.parent().unwrap();
+        let output_dir = output.parent().unwrap();
+
+        assert_eq!(collect_media_files(source, input_dir, output_dir), source);
+        assert_eq!(copy_local_packages(source, input_dir, output_dir), source);
+        assert_eq!(copy_bibliography(source, input, output), source);
+        assert!(!output_dir.exists());
+    }
+
+    #[test]
+    fn missing_files_leave_commands_as_is() {
+        unchanged_by_all_collectors(r"\includegraphics[width=\linewidth]{../figures/a.png}");
+        unchanged_by_all_collectors(r"\usepackage[utf8]{inputenc}");
+        unchanged_by_all_collectors(r"\bibliography{IEEEabrv,../sources.bib}");
+    }
+
+    #[test]
+    fn unrelated_text_is_left_alone() {
+        unchanged_by_all_collectors("");
+        unchanged_by_all_collectors("Plain text, 100\\% ünïcode \\\\ and \\emph{markup}.\n");
+        unchanged_by_all_collectors(r"\includegraphicsx{a.png} \bibliographystyle{IEEEtran}");
     }
 }

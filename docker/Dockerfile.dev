@@ -1,8 +1,8 @@
 # Arguments:
-ARG RUST_VERSION=1.72.0
+ARG RUST_VERSION=1.96
 ARG APP_NAME=texcollector
 
-FROM rust:${RUST_VERSION}-slim-bullseye AS chef
+FROM rust:${RUST_VERSION}-slim-bookworm AS chef
 
 ARG APP_NAME
 
