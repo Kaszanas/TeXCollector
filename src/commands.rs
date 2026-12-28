@@ -11,6 +11,8 @@ pub enum CommandKind {
     IncludeOnly,
     /// Shows a graphics file.
     Graphic,
+    /// Lists the directories to search for graphics.
+    GraphicsPath,
     /// Loads a comma-separated list of packages.
     Package,
     /// Loads a document class.
@@ -58,6 +60,7 @@ pub const KNOWN_COMMANDS: &[KnownCommand] = &[
         CommandKind::Graphic,
         &["pdf", "png", "jpg", "jpeg", "eps", "ps"],
     ),
+    known("graphicspath", CommandKind::GraphicsPath, &[]),
     known("usepackage", CommandKind::Package, &["sty"]),
     known("RequirePackage", CommandKind::Package, &["sty"]),
     known("documentclass", CommandKind::Class, &["cls"]),
