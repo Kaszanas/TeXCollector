@@ -23,6 +23,5 @@ services:
         "cargo",
         "test",
         "--",
-        "--nocapture",
-        "2>&1 | tee /app/logs/test_output.log"
+        "--nocapture"
       ]

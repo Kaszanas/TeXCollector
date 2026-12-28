@@ -1,0 +1,2 @@
+# Test fixtures are compared byte for byte, so never convert line endings.
+tests/files/** -text
