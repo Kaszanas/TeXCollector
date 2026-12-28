@@ -126,6 +126,43 @@ fn nested_paths_relative_to_the_main_file_take_precedence() {
 }
 
 #[test]
+fn figures_in_nested_files_are_collected() {
+    // The path in a.tex is relative to a.tex, the one after it to main.tex.
+    let collected = collect(
+        &[
+            ("main.tex", "\\input{sections/a}\n\\includegraphics{plot}\n"),
+            ("sections/a.tex", "\\includegraphics{figures/plot}\n"),
+            ("sections/figures/plot.pdf", "nested"),
+            ("plot.png", "main"),
+        ],
+        &[],
+    );
+    assert_eq!(
+        collected.unwrap(),
+        "\\includegraphics{sections/figures/plot}\n\\includegraphics{plot}\n"
+    );
+}
+
+#[test]
+fn text_that_is_not_utf8_is_unchanged() {
+    let root = tempdir().unwrap();
+    let input = root.path().join("project");
+    fs::create_dir_all(&input).unwrap();
+    // "é" in Latin-1 and in UTF-8, in the same article.
+    fs::write(input.join("main.tex"), b"caf\xe9 \\input{a}\n").unwrap();
+    fs::write(input.join("a.tex"), "café \\includegraphics{b.png}\n").unwrap();
+    fs::write(input.join("b.png"), "").unwrap();
+
+    let output = root.path().join("output");
+    assert!(run(&input.join("main.tex"), &output, &[]).status.success());
+
+    assert_eq!(
+        fs::read(output.join("collected.tex")).unwrap(),
+        b"caf\xe9 caf\xc3\xa9 \\includegraphics{b.png}\n"
+    );
+}
+
+#[test]
 fn missing_input_is_left_as_is() {
     let source = "\\input{missing} \\include{missing}\n";
     assert_eq!(collect(&[("main.tex", source)], &[]).unwrap(), source);

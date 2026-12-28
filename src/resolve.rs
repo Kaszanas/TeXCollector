@@ -10,16 +10,21 @@ pub fn file_name(written: &str) -> String {
     written.trim_matches('"').replace(r"\_", "_")
 }
 
-/// Find the first of `candidates` that exists.
+/// Find the first of `candidates` that exists, and return its path together
+/// with the candidate.
 ///
 /// LaTeX resolves every path from the directory it runs in, even in nested
 /// files, so `root_dir` is searched first. `source_dir`, the directory of the
 /// file containing the command, comes second. That supports articles whose
 /// nested paths are written relative to the file they are in.
-pub fn find_file(root_dir: &Path, source_dir: &Path, candidates: &[String]) -> Option<PathBuf> {
+pub fn find_file<'a>(
+    root_dir: &Path,
+    source_dir: &Path,
+    candidates: &'a [String],
+) -> Option<(PathBuf, &'a str)> {
     let in_root = find_in(root_dir, candidates);
     let in_source = find_in(source_dir, candidates);
-    if let (Some(used), Some(other)) = (&in_root, &in_source) {
+    if let (Some((used, _)), Some((other, _))) = (&in_root, &in_source) {
         if differ(used, other) {
             log::warn!(
                 "[resolve] ambiguous path: using {} as LaTeX does, not {}",
@@ -31,11 +36,11 @@ pub fn find_file(root_dir: &Path, source_dir: &Path, candidates: &[String]) -> O
     in_root.or(in_source)
 }
 
-fn find_in(dir: &Path, candidates: &[String]) -> Option<PathBuf> {
+fn find_in<'a>(dir: &Path, candidates: &'a [String]) -> Option<(PathBuf, &'a str)> {
     candidates
         .iter()
-        .map(|candidate| dir.join(candidate))
-        .find(|path| path.is_file())
+        .map(|candidate| (dir.join(candidate), candidate.as_str()))
+        .find(|(path, _)| path.is_file())
 }
 
 /// Whether two paths lead to files with different content.
@@ -57,7 +62,10 @@ mod tests {
         let (root, source) = (temp.path().join("root"), temp.path().join("source"));
         fs::create_dir_all(&root).unwrap();
         fs::create_dir_all(&source).unwrap();
-        let find = |name: &str| find_file(&root, &source, &[format!("{name}.tex"), name.into()]);
+        let find = |name: &str| {
+            let candidates = [format!("{name}.tex"), name.into()];
+            find_file(&root, &source, &candidates).map(|(path, _)| path)
+        };
 
         assert_eq!(find("a"), None);
         fs::write(source.join("a.tex"), "source").unwrap();

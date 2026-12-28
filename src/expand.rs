@@ -9,13 +9,55 @@ use crate::commands::CommandKind;
 use crate::resolve::{file_name, find_file};
 use crate::scanner::{find_commands, find_comments, find_control, Command};
 
+/// LaTeX source assembled from one or more files.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Article {
+    pub text: Vec<u8>,
+    /// Position in `text` from which it comes from a file in the given
+    /// directory, in ascending order.
+    origins: Vec<(usize, PathBuf)>,
+}
+
+impl Article {
+    /// Text from a single file in `source_dir`.
+    pub fn new(text: &[u8], source_dir: &Path) -> Self {
+        Self {
+            text: text.to_vec(),
+            origins: vec![(0, source_dir.to_path_buf())],
+        }
+    }
+
+    /// Directory of the file that the text at `pos` comes from.
+    pub fn source_dir(&self, pos: usize) -> &Path {
+        let following = self.origins.partition_point(|(start, _)| *start <= pos);
+        &self.origins[following.saturating_sub(1)].1
+    }
+
+    fn append(&mut self, other: Article) {
+        append(&mut self.text, &other.text);
+        let offset = self.text.len() - other.text.len();
+        let origins = other.origins.into_iter();
+        self.origins
+            .extend(origins.map(|(start, dir)| (start + offset, dir)));
+    }
+
+    /// Prepare the text to be followed by `rest`, see [`join`].
+    fn followed_by(mut self, rest: &[u8]) -> Self {
+        self.text = join(self.text, rest);
+        // Keep the origins in order if the end of the text was removed.
+        let length = self.text.len();
+        self.origins.retain(|(start, _)| *start <= length);
+        self
+    }
+}
+
 /// Read `input_path` and replace every `\input` and `\include` in it with the
 /// content of the referenced file, recursively.
 ///
 /// Paths are resolved from the directory of `input_path`, then from the
 /// directory of the file containing the command. Files that aren't found are
 /// left as commands.
-pub fn expand_file(input_path: &Path, keep_comments: bool) -> Result<Vec<u8>> {
+pub fn expand_file(input_path: &Path, keep_comments: bool) -> Result<Article> {
     let root_dir = input_path
         .parent()
         .with_context(|| format!("{} has no parent directory", input_path.display()))?;
@@ -38,7 +80,7 @@ struct Expander<'a> {
 }
 
 impl Expander<'_> {
-    fn expand(&mut self, path: &Path) -> Result<Vec<u8>> {
+    fn expand(&mut self, path: &Path) -> Result<Article> {
         let identity = fs::canonicalize(path)
             .with_context(|| format!("failed to resolve {}", path.display()))?;
         if self.open_files.contains(&identity) {
@@ -61,19 +103,20 @@ impl Expander<'_> {
         expanded
     }
 
-    fn expand_source(&mut self, source: &[u8], source_dir: &Path) -> Result<Vec<u8>> {
-        let mut output = Vec::with_capacity(source.len());
+    fn expand_source(&mut self, source: &[u8], source_dir: &Path) -> Result<Article> {
+        let mut output = Article::new(b"", source_dir);
         let mut copied_until = 0;
         for command in find_commands(source) {
             let rest = &source[command.range.end..];
             let Some(replacement) = self.replacement(&command, source, source_dir, rest)? else {
                 continue;
             };
-            append(&mut output, &source[copied_until..command.range.start]);
-            append(&mut output, &replacement);
+            let before = &source[copied_until..command.range.start];
+            output.append(Article::new(before, source_dir));
+            output.append(replacement);
             copied_until = command.range.end;
         }
-        append(&mut output, &source[copied_until..]);
+        output.append(Article::new(&source[copied_until..], source_dir));
         Ok(output)
     }
 
@@ -84,8 +127,9 @@ impl Expander<'_> {
         source: &[u8],
         source_dir: &Path,
         rest: &[u8],
-    ) -> Result<Option<Vec<u8>>> {
+    ) -> Result<Option<Article>> {
         let argument = command.argument_text(source);
+        let new_page = |text| Article::new(text, source_dir);
         match command.known.kind {
             CommandKind::IncludeOnly => {
                 let names = argument.split(|byte| *byte == b',');
@@ -96,7 +140,7 @@ impl Expander<'_> {
                 let Some(path) = self.find(&argument, source_dir) else {
                     return Ok(None);
                 };
-                Ok(Some(join(self.expand(&path)?, rest)))
+                Ok(Some(self.expand(&path)?.followed_by(rest)))
             }
             CommandKind::Include => {
                 let excluded = self
@@ -105,15 +149,15 @@ impl Expander<'_> {
                     .is_some_and(|names| !names.contains(&argument));
                 if excluded {
                     // LaTeX still starts a new page for a file it skips.
-                    return Ok(Some(join(b"\\clearpage".to_vec(), rest)));
+                    return Ok(Some(new_page(b"\\clearpage").followed_by(rest)));
                 }
                 let Some(path) = self.find(&argument, source_dir) else {
                     return Ok(None);
                 };
-                let mut content = b"\\clearpage\n".to_vec();
-                content.extend(join(self.expand(&path)?, b"\n"));
-                content.extend(b"\n\\clearpage");
-                Ok(Some(join(content, rest)))
+                let mut content = new_page(b"\\clearpage\n");
+                content.append(self.expand(&path)?.followed_by(b"\n"));
+                content.append(new_page(b"\n\\clearpage"));
+                Ok(Some(content.followed_by(rest)))
             }
             _ => Ok(None),
         }
@@ -128,7 +172,7 @@ impl Expander<'_> {
         } else {
             [with_extension, name]
         };
-        let found = find_file(self.root_dir, source_dir, &candidates);
+        let found = find_file(self.root_dir, source_dir, &candidates).map(|(path, _)| path);
         if found.is_none() {
             log::warn!("[expand] file not found, leaving command as-is: {written}");
         }

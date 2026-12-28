@@ -15,17 +15,13 @@ fn main() -> Result<()> {
 
     let resolved = resolve_paths(&args.input_file, &args.output_path, &args.output_file_name)?;
 
-    // Run the collector functions in sequence, passing the output of one as the input to the next:
-    let expanded = expand_file(&resolved.input_path, args.keep_comments)?;
-    let expanded =
-        collector::collect_media_files(&expanded, &resolved.input_dir, &resolved.output_dir);
-    let expanded =
-        collector::copy_local_packages(&expanded, &resolved.input_dir, &resolved.output_dir);
-    let expanded =
-        collector::copy_bibliography(&expanded, &resolved.input_path, &resolved.output_file_path);
+    // Inline what can be inlined, then copy the other files the article needs:
+    let article = expand_file(&resolved.input_path, args.keep_comments)?;
+    let collected = collector::collect_files(&article, &resolved.input_dir, &resolved.output_dir);
+    collector::copy_compiled_bibliography(&resolved.input_path, &resolved.output_file_path);
 
     // Finally, save the expanded LaTeX file to the output path:
-    collector::save_to_file(&expanded, &resolved.output_file_path)?;
+    collector::save_to_file(&collected, &resolved.output_file_path)?;
 
     // Return success:
     Ok(())

@@ -1,321 +1,386 @@
-//! Collects everything an expanded article references (figures, local `.sty`
-//! packages, bibliography `.bib`/`.bbl`) into a self-contained submission
-//! bundle, rewriting relative paths that would otherwise climb out of the
-//! output directory.
+//! Collects everything an expanded article references into a self-contained
+//! submission bundle.
+//!
+//! Unlike `\input`, these commands can't be replaced with the content of the
+//! file. The file is copied into the output directory instead, and the path in
+//! the command is rewritten to match.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result};
 
 use crate::commands::CommandKind;
-use crate::scanner::{find_commands, Command};
+use crate::expand::Article;
+use crate::resolve::{file_name, find_file};
+use crate::scanner::find_commands;
 
 pub fn save_to_file(output: &[u8], path: &Path) -> Result<()> {
     fs::write(path, output).with_context(|| format!("failed to write {}", path.display()))
 }
 
-/// Replace the argument of every command of the given kind with the text
-/// returned by `rewrite`. `None` leaves the command as it is.
-fn rewrite_arguments(
-    tex_source: &[u8],
-    kind: CommandKind,
-    mut rewrite: impl FnMut(&str) -> Option<String>,
-) -> Vec<u8> {
-    let mut output = Vec::with_capacity(tex_source.len());
+/// Copy the files `article` references into `output_dir` and return its text
+/// with the paths rewritten. Only the path in a command changes.
+///
+/// `root_dir` is the directory of the article's main file.
+pub fn collect_files(article: &Article, root_dir: &Path, output_dir: &Path) -> Vec<u8> {
+    let mut collector = Collector {
+        root_dir,
+        output_dir,
+        graphics_dirs: vec![String::new()],
+        copied: 0,
+    };
+    let source = &article.text;
+    let mut output = Vec::with_capacity(source.len());
     let mut copied_until = 0;
-    for command in find_commands(tex_source) {
-        if command.known.kind != kind {
-            continue;
-        }
-        if let Some(replacement) = rewrite(&argument_text(&command, tex_source)) {
-            output.extend(&tex_source[copied_until..command.argument.start]);
+    for command in find_commands(source) {
+        let argument = command.argument_text(source);
+        let argument = String::from_utf8_lossy(&argument);
+        let source_dir = article.source_dir(command.range.start);
+        let extensions = command.known.extensions;
+
+        let replacement = match command.known.kind {
+            CommandKind::GraphicsPath => Some(collector.set_graphics_path(&argument)),
+            CommandKind::Graphic => {
+                let relocated = collector.relocate_graphic(&argument, source_dir, extensions);
+                if relocated.is_none() {
+                    log::warn!("[collect] file not found, leaving path as-is: {argument}");
+                }
+                relocated
+            }
+            CommandKind::Package => {
+                collector.copy_packages(&argument);
+                None
+            }
+            CommandKind::Bibliography => {
+                Some(collector.relocate_list(&argument, source_dir, extensions))
+            }
+            _ => None,
+        };
+        if let Some(replacement) = replacement.filter(|text| *text != argument) {
+            output.extend(&source[copied_until..command.argument.start]);
             output.extend(replacement.as_bytes());
             copied_until = command.argument.end;
         }
     }
-    output.extend(&tex_source[copied_until..]);
+    output.extend(&source[copied_until..]);
+    log::info!("[collect] Copied {} file(s).", collector.copied);
     output
 }
 
-fn argument_text(command: &Command, tex_source: &[u8]) -> String {
-    String::from_utf8_lossy(&command.argument_text(tex_source)).into_owned()
+/// Copy the already-built `<input stem>.bbl`, renamed to match the output
+/// stem, so the bibliography compiles without re-running bibtex.
+pub fn copy_compiled_bibliography(input_path: &Path, output_path: &Path) {
+    let source = input_path.with_extension("bbl");
+    if !source.is_file() {
+        log::warn!(
+            "[collect] no compiled bibliography found at {}.",
+            source.display()
+        );
+        return;
+    }
+    copy(&source, &output_path.with_extension("bbl"));
 }
 
-/// Copy a single `\`-escaped relative path referenced from `input_dir` into
-/// `output_dir`, stripping any leading `../` so the result no longer climbs
-/// out of `output_dir` (e.g. `../figures_tables/x.pdf` -> `figures_tables/x.pdf`).
-///
-/// Returns the rewritten relative path text on success, or `None` if the
-/// source file doesn't exist (a warning is logged in that case).
-fn relocate_relative_file(raw_path: &str, input_dir: &Path, output_dir: &Path) -> Option<String> {
-    let remainder = raw_path.trim_start_matches("../").to_string();
+struct Collector<'a> {
+    root_dir: &'a Path,
+    output_dir: &'a Path,
+    /// Prefixes tried for graphics: none, then those set by `\graphicspath`.
+    graphics_dirs: Vec<String>,
+    copied: usize,
+}
 
-    // LaTeX filenames sometimes escape underscores (e.g. "shap\_bar.pdf")
-    // even though the file on disk has a literal underscore.
-    let source = input_dir.join(raw_path.replace(r"\_", "_"));
-    let delatexed_remainder = remainder.replace(r"\_", "_");
+impl Collector<'_> {
+    /// Copy the file written as `written` in a command and return its new path,
+    /// written the same way. Returns `None` if the file can't be copied.
+    ///
+    /// `prefixes` are directories to try in front of the name, in order.
+    fn relocate(
+        &mut self,
+        written: &str,
+        source_dir: &Path,
+        extensions: &[&str],
+        prefixes: &[String],
+    ) -> Option<String> {
+        let name = file_name(written);
+        let mut candidates = Vec::new();
+        for prefix in prefixes {
+            candidates.push(format!("{prefix}{name}"));
+            for extension in extensions {
+                candidates.push(format!("{prefix}{name}.{extension}"));
+            }
+        }
+        let (source, candidate) = find_file(self.root_dir, source_dir, &candidates)?;
 
-    if !source.is_file() {
-        log::warn!("[collect] file not found, leaving path as-is: {raw_path}");
-        return None;
-    }
-
-    let dest = output_dir.join(&delatexed_remainder);
-    if let Some(parent) = dest.parent() {
-        if let Err(err) = fs::create_dir_all(parent) {
-            log::warn!("[collect] failed to create {}: {err}", parent.display());
+        let destination = destination(&source, candidate, self.root_dir);
+        if !copy(&source, &self.output_dir.join(&destination)) {
             return None;
         }
-    }
-    if let Err(err) = fs::copy(&source, &dest) {
-        log::warn!(
-            "[collect] failed to copy {} -> {}: {err}",
-            source.display(),
-            dest.display()
-        );
-        return None;
-    }
+        self.copied += 1;
 
-    Some(remainder)
-}
-
-/// Copy every `\includegraphics` target referenced in `tex_source` from
-/// `input_dir` into `output_dir`, rewriting paths so they no longer climb
-/// out of `output_dir`.
-pub fn collect_media_files(tex_source: &[u8], input_dir: &Path, output_dir: &Path) -> Vec<u8> {
-    let mut copied = 0u32;
-    let mut warned = 0u32;
-
-    let rewritten = rewrite_arguments(tex_source, CommandKind::Graphic, |raw_path| {
-        let relocated = relocate_relative_file(raw_path, input_dir, output_dir);
-        match relocated {
-            Some(_) => copied += 1,
-            None => warned += 1,
+        let mut path = destination;
+        let complete = prefixes
+            .iter()
+            .any(|prefix| *candidate == format!("{prefix}{name}"));
+        if !complete {
+            // The extension was left out, so leave it out again.
+            path.truncate(path.rfind('.').unwrap_or(path.len()));
         }
-        relocated
-    });
-
-    log::info!("[collect] Copied {copied} figure(s), {warned} warning(s).");
-    rewritten
-}
-
-/// Copy any local `.sty` file referenced via `\usepackage{...}` that lives
-/// alongside the main .tex file into `output_dir`. Package names don't
-/// encode a path, so no text rewriting is needed.
-pub fn copy_local_packages(tex_source: &[u8], input_dir: &Path, output_dir: &Path) -> Vec<u8> {
-    let mut copied: Vec<String> = Vec::new();
-
-    for command in find_commands(tex_source) {
-        if command.known.kind != CommandKind::Package {
-            continue;
+        if written.contains(r"\_") {
+            path = path.replace('_', r"\_");
         }
-        for name in argument_text(&command, tex_source).split(',') {
-            let name = name.trim();
-            let source = input_dir.join(format!("{name}.sty"));
-            if !source.is_file() {
-                continue;
-            }
-            let Some(file_name) = source.file_name() else {
-                continue;
-            };
-            if fs::copy(&source, output_dir.join(file_name)).is_ok() {
-                copied.push(file_name.to_string_lossy().into_owned());
-            }
+        if written.starts_with('"') {
+            path = format!("\"{path}\"");
         }
+        Some(path)
     }
 
-    let joined = if copied.is_empty() {
-        "-".to_string()
-    } else {
-        copied.join(", ")
-    };
-    log::info!(
-        "[collect] Copied {} local package(s): {joined}.",
-        copied.len()
-    );
+    fn relocate_graphic(
+        &mut self,
+        written: &str,
+        source_dir: &Path,
+        extensions: &[&str],
+    ) -> Option<String> {
+        let prefixes = self.graphics_dirs.clone();
+        self.relocate(written, source_dir, extensions, &prefixes)
+    }
 
-    tex_source.to_vec()
-}
-
-/// Copy any locally-resolvable `\bibliography{...}` entries (e.g.
-/// `../sources.bib`) into the bundle and rewrite their path, leaving
-/// distribution-provided entries (e.g. `IEEEabrv`) untouched. Also copies
-/// the already-built `<input stem>.bbl`, renamed to match the output stem,
-/// so the bibliography compiles without re-running bibtex.
-pub fn copy_bibliography(tex_source: &[u8], input_path: &Path, output_path: &Path) -> Vec<u8> {
-    let input_dir = input_path.parent().unwrap_or_else(|| Path::new("."));
-    let output_dir = output_path.parent().unwrap_or_else(|| Path::new("."));
-
-    let rewritten = rewrite_arguments(tex_source, CommandKind::Bibliography, |argument| {
-        let rewritten_entries: Vec<String> = argument
+    /// Relocate every entry of a comma-separated list. Entries that aren't
+    /// found, such as those provided by the LaTeX distribution, stay as is.
+    fn relocate_list(&mut self, list: &str, source_dir: &Path, extensions: &[&str]) -> String {
+        let entries: Vec<String> = list
             .split(',')
-            .map(str::trim)
             .map(|entry| {
-                let has_extension = entry.ends_with(".bib");
-                let raw_path = if has_extension {
-                    entry.to_string()
-                } else {
-                    format!("{entry}.bib")
-                };
-
-                match relocate_relative_file(&raw_path, input_dir, output_dir) {
-                    Some(relocated) if has_extension => relocated,
-                    Some(relocated) => relocated
-                        .strip_suffix(".bib")
-                        .unwrap_or(&relocated)
-                        .to_string(),
+                let name = entry.trim();
+                match self.relocate(name, source_dir, extensions, &[String::new()]) {
+                    Some(relocated) => entry.replace(name, &relocated),
                     None => entry.to_string(),
                 }
             })
             .collect();
-
-        Some(rewritten_entries.join(","))
-    });
-
-    let bbl_source = input_path.with_extension("bbl");
-    let bbl_dest = output_path.with_extension("bbl");
-    if bbl_source.is_file() {
-        match fs::copy(&bbl_source, &bbl_dest) {
-            Ok(_) => log::info!(
-                "[collect] Copied bibliography: {} -> {}.",
-                bbl_source.file_name().unwrap_or_default().to_string_lossy(),
-                bbl_dest.file_name().unwrap_or_default().to_string_lossy()
-            ),
-            Err(err) => log::warn!(
-                "[collect] failed to copy {} -> {}: {err}",
-                bbl_source.display(),
-                bbl_dest.display()
-            ),
-        }
-    } else {
-        log::warn!(
-            "[collect] no compiled bibliography found at {}.",
-            bbl_source.display()
-        );
+        entries.join(",")
     }
 
-    rewritten
+    /// Remember the directories listed in a `\graphicspath` argument, such as
+    /// `{../figures/}{images/}`, and return them as they are in the bundle.
+    fn set_graphics_path(&mut self, argument: &str) -> String {
+        let directories: Vec<&str> = argument
+            .split(['{', '}'])
+            .map(str::trim)
+            .filter(|directory| !directory.is_empty())
+            .collect();
+        self.graphics_dirs = std::iter::once("")
+            .chain(directories.iter().copied())
+            .map(file_name)
+            .collect();
+        directories
+            .iter()
+            .map(|directory| format!("{{{}}}", directory.trim_start_matches("../")))
+            .collect()
+    }
+
+    /// Copy any local `.sty` file that lives alongside the main .tex file.
+    /// Package names don't encode a path, so no text rewriting is needed.
+    fn copy_packages(&mut self, names: &str) {
+        for name in names.split(',') {
+            let source = self.root_dir.join(format!("{}.sty", name.trim()));
+            if let (true, Some(file_name)) = (source.is_file(), source.file_name()) {
+                self.copied += usize::from(copy(&source, &self.output_dir.join(file_name)));
+            }
+        }
+    }
+}
+
+/// Where to put a file in the bundle, relative to the output directory.
+///
+/// Files below the main file's directory keep their place. For others, the
+/// leading `../` are dropped: `../figures/x.pdf` becomes `figures/x.pdf`.
+fn destination(source: &Path, written: &str, root_dir: &Path) -> String {
+    let source = normalize(source);
+    let relative = match source.strip_prefix(normalize(root_dir)) {
+        Ok(below_root) => below_root.to_path_buf(),
+        Err(_) if Path::new(written).is_absolute() => {
+            source.file_name().map(PathBuf::from).unwrap_or_default()
+        }
+        Err(_) => normalize(Path::new(written)),
+    };
+    let names: Vec<_> = relative
+        .components()
+        .filter(|component| matches!(component, Component::Normal(_)))
+        .map(|component| component.as_os_str().to_string_lossy())
+        .collect();
+    names.join("/")
+}
+
+/// Resolve `.` and `..` without accessing the file system.
+fn normalize(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir if normalized.file_name().is_some() => {
+                normalized.pop();
+            }
+            _ => normalized.push(component),
+        }
+    }
+    normalized
+}
+
+/// Copy a file, creating the directories it needs. Logs a warning on failure.
+fn copy(source: &Path, destination: &Path) -> bool {
+    let result = destination
+        .parent()
+        .map_or(Ok(()), fs::create_dir_all)
+        .and_then(|()| fs::copy(source, destination));
+    if let Err(err) = &result {
+        log::warn!(
+            "[collect] failed to copy {} -> {}: {err}",
+            source.display(),
+            destination.display()
+        );
+    }
+    result.is_ok()
 }
 
 /// Tests that create, read or copy files.
 #[cfg(test)]
 mod filesystem_tests {
     use super::*;
-    use tempfile::tempdir;
+    use tempfile::{tempdir, TempDir};
 
-    #[test]
-    fn relocate_strips_leading_parent_dirs_and_copies_file() {
-        let temp = tempdir().unwrap();
-        let root = temp.path();
-        let input_dir = root.join("input");
-        let output_dir = root.join("output");
-        fs::create_dir_all(&input_dir).unwrap();
-        fs::create_dir_all(&output_dir).unwrap();
-        // "../figures/x.pdf" is relative to input_dir, so it resolves to a
-        // sibling of input_dir - matching the real fixture layout where
-        // figures/ sits alongside pre_print/, not inside it.
-        fs::create_dir_all(root.join("figures")).unwrap();
-        fs::write(root.join("figures/x.pdf"), b"pdf-bytes").unwrap();
+    /// A project whose main file is in `pre_print/`, next to `files`.
+    struct Project(TempDir);
 
-        let relocated = relocate_relative_file("../figures/x.pdf", &input_dir, &output_dir);
+    impl Project {
+        fn new(files: &[&str]) -> Self {
+            let temp = tempdir().unwrap();
+            fs::create_dir_all(temp.path().join("pre_print")).unwrap();
+            for name in files {
+                let path = temp.path().join(name);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, name).unwrap();
+            }
+            Self(temp)
+        }
 
-        assert_eq!(relocated.as_deref(), Some("figures/x.pdf"));
-        assert!(output_dir.join("figures/x.pdf").is_file());
+        fn collect_from(&self, source_dir: &str, source: &str) -> String {
+            let article = Article::new(source.as_bytes(), &self.0.path().join(source_dir));
+            let root_dir = self.0.path().join("pre_print");
+            let output = collect_files(&article, &root_dir, &self.0.path().join("output"));
+            String::from_utf8(output).unwrap()
+        }
+
+        fn collect(&self, source: &str) -> String {
+            self.collect_from("pre_print", source)
+        }
+
+        /// Content of a collected file, which is the path it was copied from.
+        fn collected(&self, name: &str) -> String {
+            fs::read_to_string(self.0.path().join("output").join(name)).unwrap_or_default()
+        }
     }
 
     #[test]
-    fn relocate_unescapes_underscore_for_filesystem_lookup_only() {
-        let temp = tempdir().unwrap();
-        let root = temp.path();
-        let input_dir = root.join("input");
-        let output_dir = root.join("output");
-        fs::create_dir_all(&input_dir).unwrap();
-        fs::create_dir_all(&output_dir).unwrap();
-        fs::write(input_dir.join("shap_bar.pdf"), b"pdf-bytes").unwrap();
-
-        let relocated = relocate_relative_file(r"shap\_bar.pdf", &input_dir, &output_dir);
-
-        // The returned path text keeps the LaTeX escape.
-        assert_eq!(relocated.as_deref(), Some(r"shap\_bar.pdf"));
-        assert!(output_dir.join("shap_bar.pdf").is_file());
-    }
-
-    #[test]
-    fn relocate_returns_none_when_source_missing() {
-        let temp = tempdir().unwrap();
-        let root = temp.path();
-        let input_dir = root.join("input");
-        let output_dir = root.join("output");
-        fs::create_dir_all(&input_dir).unwrap();
-        fs::create_dir_all(&output_dir).unwrap();
-
-        let relocated = relocate_relative_file("does_not_exist.pdf", &input_dir, &output_dir);
-
-        assert!(relocated.is_none());
-    }
-
-    #[test]
-    fn collect_media_files_rewrites_paths_and_copies() {
-        let temp = tempdir().unwrap();
-        let root = temp.path();
-        let input_dir = root.join("input");
-        let output_dir = root.join("output");
-        fs::create_dir_all(&input_dir).unwrap();
-        fs::create_dir_all(&output_dir).unwrap();
-        // See note in relocate_strips_leading_parent_dirs_and_copies_file.
-        fs::create_dir_all(root.join("figures")).unwrap();
-        fs::write(root.join("figures/plot.png"), b"png-bytes").unwrap();
-
-        let source = br"before \includegraphics[width=\linewidth]{../figures/plot.png} after";
-        let rewritten = collect_media_files(source, &input_dir, &output_dir);
-
+    fn graphics_are_copied_and_only_their_path_is_rewritten() {
+        let project = Project::new(&["figures/plot.png"]);
         assert_eq!(
-            rewritten,
-            br"before \includegraphics[width=\linewidth]{figures/plot.png} after"
+            project.collect("a \\includegraphics [width=\\linewidth] % b\n{../figures/plot.png} c"),
+            "a \\includegraphics [width=\\linewidth] % b\n{figures/plot.png} c"
         );
-        assert!(output_dir.join("figures/plot.png").is_file());
+        assert_eq!(project.collected("figures/plot.png"), "figures/plot.png");
     }
 
     #[test]
-    fn copy_local_packages_copies_matching_sty_files() {
-        let temp = tempdir().unwrap();
-        let root = temp.path();
-        let input_dir = root.join("input");
-        let output_dir = root.join("output");
-        fs::create_dir_all(&input_dir).unwrap();
-        fs::create_dir_all(&output_dir).unwrap();
-        fs::write(input_dir.join("arxiv.sty"), b"sty-bytes").unwrap();
-
-        let source = br"\usepackage{arxiv}";
-        let unchanged = copy_local_packages(source, &input_dir, &output_dir);
-
-        assert_eq!(unchanged, source);
-        assert!(output_dir.join("arxiv.sty").is_file());
+    fn paths_that_need_no_change_are_kept_as_written() {
+        let project = Project::new(&["pre_print/plot.png"]);
+        let source = r"\includegraphics{ plot.png }";
+        assert_eq!(project.collect(source), source);
+        assert_eq!(project.collected("plot.png"), "pre_print/plot.png");
     }
 
     #[test]
-    fn copy_bibliography_rewrites_bib_path_and_copies_bbl() {
-        let temp = tempdir().unwrap();
-        let root = temp.path();
-        let input_dir = root.join("input");
-        let output_dir = root.join("output");
-        fs::create_dir_all(&input_dir).unwrap();
-        fs::create_dir_all(&output_dir).unwrap();
-        // "../sources.bib" is relative to input_dir, so it resolves to a
-        // sibling of input_dir - matching the real fixture layout.
-        fs::write(root.join("sources.bib"), b"@article{}").unwrap();
-        fs::write(input_dir.join("main.bbl"), b"\\bibitem{}").unwrap();
+    fn extension_may_be_left_out() {
+        let project = Project::new(&["figures/plot.v1.pdf", "f.pdf"]);
+        assert_eq!(
+            project.collect(r"\includegraphics{../figures/plot.v1}"),
+            r"\includegraphics{figures/plot.v1}"
+        );
+        assert!(!project.collected("figures/plot.v1.pdf").is_empty());
+        assert_eq!(
+            project.collect(r"\includegraphics{../f}"),
+            r"\includegraphics{f}"
+        );
+    }
 
-        let input_path = input_dir.join("main.tex");
-        let output_path = output_dir.join("collected.tex");
+    #[test]
+    fn escapes_and_quotes_are_kept() {
+        let project = Project::new(&["figures/shap_bar.pdf", "figures/my plot.pdf"]);
+        assert_eq!(
+            project.collect(r"\includegraphics{../figures/shap\_bar.pdf}"),
+            r"\includegraphics{figures/shap\_bar.pdf}"
+        );
+        assert_eq!(
+            project.collect(r#"\includegraphics{"../figures/my plot"}"#),
+            r#"\includegraphics{"figures/my plot"}"#
+        );
+        assert!(!project.collected("figures/shap_bar.pdf").is_empty());
+    }
 
-        let source = br"\bibliography{../sources}";
-        let rewritten = copy_bibliography(source, &input_path, &output_path);
+    #[test]
+    fn graphicspath_is_used_to_find_graphics() {
+        let project = Project::new(&["figures/a.png", "pre_print/images/b.png"]);
+        assert_eq!(
+            project.collect(
+                r"\graphicspath{{../figures/}{images/}}\includegraphics{a}\includegraphics{b.png}"
+            ),
+            r"\graphicspath{{figures/}{images/}}\includegraphics{figures/a}\includegraphics{images/b.png}"
+        );
+        assert_eq!(project.collected("figures/a.png"), "figures/a.png");
+        assert_eq!(project.collected("images/b.png"), "pre_print/images/b.png");
+    }
 
-        assert_eq!(rewritten, br"\bibliography{sources}");
-        assert!(output_dir.join("sources.bib").is_file());
-        assert!(output_dir.join("collected.bbl").is_file());
+    #[test]
+    fn graphics_in_nested_files_may_be_relative_to_that_file() {
+        let project = Project::new(&["pre_print/results/figures/a.png", "shared/b.png"]);
+        assert_eq!(
+            project.collect_from("pre_print/results", r"\includegraphics{figures/a.png}"),
+            r"\includegraphics{results/figures/a.png}"
+        );
+        assert_eq!(
+            project.collect_from("pre_print/results", r"\includegraphics{../../shared/b.png}"),
+            r"\includegraphics{shared/b.png}"
+        );
+        assert!(!project.collected("results/figures/a.png").is_empty());
+    }
+
+    #[test]
+    fn local_packages_are_copied() {
+        let project = Project::new(&["pre_print/arxiv.sty"]);
+        let source = r"\usepackage{url, arxiv}";
+        assert_eq!(project.collect(source), source);
+        assert!(!project.collected("arxiv.sty").is_empty());
+    }
+
+    #[test]
+    fn local_bibliographies_are_copied_and_others_are_kept() {
+        let project = Project::new(&["sources.bib", "more.bib"]);
+        assert_eq!(
+            project.collect(r"\bibliography{IEEEabrv, ../sources,../more.bib}"),
+            r"\bibliography{IEEEabrv, sources,more.bib}"
+        );
+        assert!(!project.collected("sources.bib").is_empty());
+        assert!(!project.collected("more.bib").is_empty());
+    }
+
+    #[test]
+    fn compiled_bibliography_is_renamed_to_match_the_output() {
+        let project = Project::new(&["pre_print/main.bbl", "output/.keep"]);
+        copy_compiled_bibliography(
+            &project.0.path().join("pre_print/main.tex"),
+            &project.0.path().join("output/collected.tex"),
+        );
+        assert_eq!(project.collected("collected.bbl"), "pre_print/main.bbl");
     }
 }
 
@@ -325,42 +390,51 @@ mod filesystem_tests {
 mod text_tests {
     use super::*;
 
-    fn unchanged_by_all_collectors(source: &str) {
-        let source = source.as_bytes();
-        let input = Path::new("does-not-exist/main.tex");
-        let output = Path::new("does-not-exist-either/collected.tex");
-        let input_dir = input.parent().unwrap();
-        let output_dir = output.parent().unwrap();
+    fn unchanged(source: &str) {
+        let root_dir = Path::new("does-not-exist");
+        let output_dir = Path::new("does-not-exist-either");
+        let article = Article::new(source.as_bytes(), root_dir);
 
-        assert_eq!(collect_media_files(source, input_dir, output_dir), source);
-        assert_eq!(copy_local_packages(source, input_dir, output_dir), source);
-        assert_eq!(copy_bibliography(source, input, output), source);
+        let output = collect_files(&article, root_dir, output_dir);
+
+        assert_eq!(String::from_utf8(output).unwrap(), source);
         assert!(!output_dir.exists());
     }
 
     #[test]
     fn missing_files_leave_commands_as_is() {
-        unchanged_by_all_collectors(r"\includegraphics[width=\linewidth]{../figures/a.png}");
-        unchanged_by_all_collectors(r"\usepackage[utf8]{inputenc}");
-        unchanged_by_all_collectors(r"\bibliography{IEEEabrv,../sources.bib}");
+        unchanged(r"\includegraphics[width=\linewidth]{../figures/a.png}");
+        unchanged(r"\usepackage[utf8]{inputenc}");
+        unchanged(r"\bibliography{IEEEabrv,../sources.bib}");
     }
 
     #[test]
     fn commands_in_comments_are_ignored() {
-        // Cargo.toml exists, so it would be copied if the comment were read.
-        let source = b"% \\includegraphics{Cargo.toml}";
-        let output_dir = Path::new("does-not-exist-either");
-        assert_eq!(
-            collect_media_files(source, Path::new("."), output_dir),
-            source
-        );
-        assert!(!output_dir.exists());
+        // This file exists, so it would be copied if the comment were read.
+        unchanged(&format!(
+            "% \\includegraphics{{{}/Cargo.toml}}",
+            env!("CARGO_MANIFEST_DIR")
+        ));
     }
 
     #[test]
     fn unrelated_text_is_left_alone() {
-        unchanged_by_all_collectors("");
-        unchanged_by_all_collectors("Plain text, 100\\% ünïcode \\\\ and \\emph{markup}.\n");
-        unchanged_by_all_collectors(r"\includegraphicsx{a.png} \bibliographystyle{IEEEtran}");
+        unchanged("");
+        unchanged("Plain text, 100\\% ünïcode \\\\ and \\emph{markup}.\n");
+        unchanged(r"\includegraphicsx{a.png} \bibliographystyle{IEEEtran}");
+    }
+
+    #[test]
+    fn destination_stays_inside_the_bundle() {
+        let root = Path::new("/project/main");
+        for (written, expected) in [
+            ("a/x.png", "a/x.png"),
+            ("./a//x.png", "a/x.png"),
+            ("../a/x.png", "a/x.png"),
+            ("a/../../b/x.png", "b/x.png"),
+            ("../main/a/x.png", "a/x.png"),
+        ] {
+            assert_eq!(destination(&root.join(written), written, root), expected);
+        }
     }
 }
