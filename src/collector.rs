@@ -8,29 +8,11 @@
 use std::fs;
 use std::path::Path;
 use std::process::Command;
-use std::sync::LazyLock;
 
 use anyhow::{bail, Context, Result};
-use regex::{Captures, Regex};
 
-static INCLUDEGRAPHICS_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\\includegraphics(\[[^\]]*\])?\{([^}]*)\}")
-        .expect("INCLUDEGRAPHICS_RE pattern is a valid, hardcoded regex")
-});
-
-static USEPACKAGE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\\usepackage(?:\[[^\]]*\])?\{([^}]*)\}")
-        .expect("USEPACKAGE_RE pattern is a valid, hardcoded regex")
-});
-
-static BIBLIOGRAPHY_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\\bibliography\{([^}]*)\}")
-        .expect("BIBLIOGRAPHY_RE pattern is a valid, hardcoded regex")
-});
-
-static LEADING_PARENT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?:\.\./)+").expect("LEADING_PARENT_RE pattern is a valid, hardcoded regex")
-});
+use crate::commands::CommandKind;
+use crate::scanner::{find_commands, Command as LatexCommand};
 
 /// Run `latexpand` against `input_path`, from within its parent directory.
 ///
@@ -69,6 +51,33 @@ pub fn save_to_file(output: &str, path: &Path) -> Result<()> {
     fs::write(path, output).with_context(|| format!("failed to write {}", path.display()))
 }
 
+/// Replace the argument of every command of the given kind with the text
+/// returned by `rewrite`. `None` leaves the command as it is.
+fn rewrite_arguments(
+    tex_source: &str,
+    kind: CommandKind,
+    mut rewrite: impl FnMut(&str) -> Option<String>,
+) -> String {
+    let mut output = String::with_capacity(tex_source.len());
+    let mut copied_until = 0;
+    for command in find_commands(tex_source.as_bytes()) {
+        if command.known.kind != kind {
+            continue;
+        }
+        if let Some(replacement) = rewrite(&argument_text(&command, tex_source)) {
+            output.push_str(&tex_source[copied_until..command.argument.start]);
+            output.push_str(&replacement);
+            copied_until = command.argument.end;
+        }
+    }
+    output.push_str(&tex_source[copied_until..]);
+    output
+}
+
+fn argument_text(command: &LatexCommand, tex_source: &str) -> String {
+    String::from_utf8_lossy(&command.argument_text(tex_source.as_bytes())).into_owned()
+}
+
 /// Copy a single `\`-escaped relative path referenced from `input_dir` into
 /// `output_dir`, stripping any leading `../` so the result no longer climbs
 /// out of `output_dir` (e.g. `../figures_tables/x.pdf` -> `figures_tables/x.pdf`).
@@ -76,7 +85,7 @@ pub fn save_to_file(output: &str, path: &Path) -> Result<()> {
 /// Returns the rewritten relative path text on success, or `None` if the
 /// source file doesn't exist (a warning is logged in that case).
 fn relocate_relative_file(raw_path: &str, input_dir: &Path, output_dir: &Path) -> Option<String> {
-    let remainder = LEADING_PARENT_RE.replace(raw_path, "").into_owned();
+    let remainder = raw_path.trim_start_matches("../").to_string();
 
     // LaTeX filenames sometimes escape underscores (e.g. "shap\_bar.pdf")
     // even though the file on disk has a literal underscore.
@@ -114,24 +123,17 @@ pub fn collect_media_files(tex_source: &str, input_dir: &Path, output_dir: &Path
     let mut copied = 0u32;
     let mut warned = 0u32;
 
-    let rewritten = INCLUDEGRAPHICS_RE.replace_all(tex_source, |caps: &Captures| {
-        let options = caps.get(1).map_or("", |m| m.as_str());
-        let raw_path = &caps[2];
-
-        match relocate_relative_file(raw_path, input_dir, output_dir) {
-            Some(relocated) => {
-                copied += 1;
-                format!(r"\includegraphics{options}{{{relocated}}}")
-            }
-            None => {
-                warned += 1;
-                caps[0].to_string()
-            }
+    let rewritten = rewrite_arguments(tex_source, CommandKind::Graphic, |raw_path| {
+        let relocated = relocate_relative_file(raw_path, input_dir, output_dir);
+        match relocated {
+            Some(_) => copied += 1,
+            None => warned += 1,
         }
+        relocated
     });
 
     log::info!("[collect] Copied {copied} figure(s), {warned} warning(s).");
-    rewritten.into_owned()
+    rewritten
 }
 
 /// Copy any local `.sty` file referenced via `\usepackage{...}` that lives
@@ -140,8 +142,11 @@ pub fn collect_media_files(tex_source: &str, input_dir: &Path, output_dir: &Path
 pub fn copy_local_packages(tex_source: &str, input_dir: &Path, output_dir: &Path) -> String {
     let mut copied: Vec<String> = Vec::new();
 
-    for caps in USEPACKAGE_RE.captures_iter(tex_source) {
-        for name in caps[1].split(',') {
+    for command in find_commands(tex_source.as_bytes()) {
+        if command.known.kind != CommandKind::Package {
+            continue;
+        }
+        for name in argument_text(&command, tex_source).split(',') {
             let name = name.trim();
             let source = input_dir.join(format!("{name}.sty"));
             if !source.is_file() {
@@ -178,8 +183,8 @@ pub fn copy_bibliography(tex_source: &str, input_path: &Path, output_path: &Path
     let input_dir = input_path.parent().unwrap_or_else(|| Path::new("."));
     let output_dir = output_path.parent().unwrap_or_else(|| Path::new("."));
 
-    let rewritten = BIBLIOGRAPHY_RE.replace_all(tex_source, |caps: &Captures| {
-        let rewritten_entries: Vec<String> = caps[1]
+    let rewritten = rewrite_arguments(tex_source, CommandKind::Bibliography, |argument| {
+        let rewritten_entries: Vec<String> = argument
             .split(',')
             .map(str::trim)
             .map(|entry| {
@@ -201,7 +206,7 @@ pub fn copy_bibliography(tex_source: &str, input_path: &Path, output_path: &Path
             })
             .collect();
 
-        format!(r"\bibliography{{{}}}", rewritten_entries.join(","))
+        Some(rewritten_entries.join(","))
     });
 
     let bbl_source = input_path.with_extension("bbl");
@@ -226,7 +231,7 @@ pub fn copy_bibliography(tex_source: &str, input_path: &Path, output_path: &Path
         );
     }
 
-    rewritten.into_owned()
+    rewritten
 }
 
 /// Tests that create, read or copy files.
@@ -373,6 +378,18 @@ mod text_tests {
         unchanged_by_all_collectors(r"\includegraphics[width=\linewidth]{../figures/a.png}");
         unchanged_by_all_collectors(r"\usepackage[utf8]{inputenc}");
         unchanged_by_all_collectors(r"\bibliography{IEEEabrv,../sources.bib}");
+    }
+
+    #[test]
+    fn commands_in_comments_are_ignored() {
+        // Cargo.toml exists, so it would be copied if the comment were read.
+        let source = "% \\includegraphics{Cargo.toml}";
+        let output_dir = Path::new("does-not-exist-either");
+        assert_eq!(
+            collect_media_files(source, Path::new("."), output_dir),
+            source
+        );
+        assert!(!output_dir.exists());
     }
 
     #[test]
