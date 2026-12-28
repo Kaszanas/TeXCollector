@@ -19,7 +19,7 @@ fn run(input: &Path, output_dir: &Path, arguments: &[&str]) -> Output {
         .unwrap()
 }
 
-/// Write `files` to a new project and collect its `main.tex`.
+/// Write `files` to a new project and collect the first one.
 fn collect(files: &[(&str, &str)], arguments: &[&str]) -> Result<String, String> {
     let root = tempdir().unwrap();
     for (name, content) in files {
@@ -29,7 +29,7 @@ fn collect(files: &[(&str, &str)], arguments: &[&str]) -> Result<String, String>
     }
     let output_dir = root.path().join("output");
     let result = run(
-        &root.path().join("project/main.tex"),
+        &root.path().join("project").join(files[0].0),
         &output_dir,
         arguments,
     );
@@ -92,6 +92,37 @@ fn include_starts_and_ends_a_page_and_respects_includeonly() {
         collected.unwrap(),
         "\\includeonly{a}\n\\clearpage\nA\n\\clearpage\n\\clearpage\n"
     );
+}
+
+#[test]
+fn nested_paths_may_be_relative_to_the_file_they_are_in() {
+    // The example from issue #10.
+    let collected = collect(
+        &[
+            ("a/b/pre_print/main.tex", "\\input{../1_introduction.tex}\n"),
+            (
+                "a/b/1_introduction.tex",
+                "\\section{Introduction}\n\\input{../../1_introduction_content.tex}\n",
+            ),
+            ("1_introduction_content.tex", "Content\n"),
+        ],
+        &[],
+    );
+    assert_eq!(collected.unwrap(), "\\section{Introduction}\nContent\n");
+}
+
+#[test]
+fn nested_paths_relative_to_the_main_file_take_precedence() {
+    let collected = collect(
+        &[
+            ("main.tex", "\\input{sections/a}\n"),
+            ("sections/a.tex", "\\input{b}\n"),
+            ("sections/b.tex", "next to a.tex\n"),
+            ("b.tex", "next to main.tex\n"),
+        ],
+        &[],
+    );
+    assert_eq!(collected.unwrap(), "next to main.tex\n");
 }
 
 #[test]
