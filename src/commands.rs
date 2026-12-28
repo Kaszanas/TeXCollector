@@ -7,6 +7,8 @@ pub enum CommandKind {
     Input,
     /// Reads the file in place, on its own pages (`\include`).
     Include,
+    /// Limits which files `\include` reads.
+    IncludeOnly,
     /// Shows a graphics file.
     Graphic,
     /// Loads a comma-separated list of packages.
@@ -50,6 +52,7 @@ const fn known(
 pub const KNOWN_COMMANDS: &[KnownCommand] = &[
     known("input", CommandKind::Input, &["tex"]),
     known("include", CommandKind::Include, &["tex"]),
+    known("includeonly", CommandKind::IncludeOnly, &["tex"]),
     known(
         "includegraphics",
         CommandKind::Graphic,
