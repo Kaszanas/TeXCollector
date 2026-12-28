@@ -3,6 +3,7 @@ use clap::Parser;
 use simple_logger::SimpleLogger;
 use texcollector::cli;
 use texcollector::collector;
+use texcollector::expand::expand_file;
 use texcollector::paths::resolve_paths;
 
 fn main() -> Result<()> {
@@ -15,7 +16,7 @@ fn main() -> Result<()> {
     let resolved = resolve_paths(&args.input_file, &args.output_path, &args.output_file_name)?;
 
     // Run the collector functions in sequence, passing the output of one as the input to the next:
-    let expanded = collector::call_latexpand(&resolved.input_path)?;
+    let expanded = expand_file(&resolved.input_path, args.keep_comments)?;
     let expanded =
         collector::collect_media_files(&expanded, &resolved.input_dir, &resolved.output_dir);
     let expanded =

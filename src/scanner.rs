@@ -16,6 +16,8 @@ const VERBATIM_ENVIRONMENTS: &[&[u8]] = &[
     b"lstlisting",
     b"minted",
     b"comment",
+    b"filecontents",
+    b"filecontents*",
 ];
 
 /// Commands taking an argument in which `%` and `\` are ordinary characters.
@@ -77,6 +79,34 @@ pub fn find_commands(source: &[u8]) -> Vec<Command> {
         }
     }
     commands
+}
+
+/// Find every comment, without the line break that ends it.
+pub fn find_comments(source: &[u8]) -> Vec<Range<usize>> {
+    items(source)
+        .filter(|(item, _)| matches!(item, Item::Comment))
+        .map(|(_, range)| range)
+        .collect()
+}
+
+/// Find the first use of the command `name`, given without the backslash.
+pub fn find_control(source: &[u8], name: &[u8]) -> Option<Range<usize>> {
+    items(source)
+        .find(|(item, _)| matches!(item, Item::Control(found) if *found == name))
+        .map(|(_, range)| range)
+}
+
+fn items(source: &[u8]) -> impl Iterator<Item = (Item<'_>, Range<usize>)> {
+    let mut pos = 0;
+    std::iter::from_fn(move || {
+        if pos == source.len() {
+            return None;
+        }
+        let start = pos;
+        let (item, end) = item_at(source, start);
+        pos = end;
+        Some((item, start..end))
+    })
 }
 
 /// The smallest piece of source the scanner tells apart.

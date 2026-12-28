@@ -7,8 +7,8 @@ use clap::Parser;
 #[command(
     author = "Andrzej 'Kaszanas' Białecki",
     version,
-    about = "TeXCollector helps you with bigger LaTeX projects spanning multiple files. Assumes existing latexpand installation.",
-    long_about = "TeXCollector helps you with bigger LaTeX projects spanning multiple files. Assumes existing latexpand installation. TeXCollector inlines inputs, copies figures, .sty and .bib files, and emits a single submission-ready .tex."
+    about = "TeXCollector helps you with bigger LaTeX projects spanning multiple files.",
+    long_about = "TeXCollector helps you with bigger LaTeX projects spanning multiple files. TeXCollector inlines inputs, copies figures, .sty and .bib files, and emits a single submission-ready .tex."
 )]
 pub struct CLIArguments {
     /// Path to the .tex file that will be collected.
@@ -37,4 +37,10 @@ pub struct CLIArguments {
         help = "Optional name for the output .tex file. If not provided, the default name will be used."
     )]
     pub output_file_name: String,
+
+    #[arg(
+        long,
+        help = "Keep LaTeX comments, and any text after \\end{document}, in the output. They are removed by default."
+    )]
+    pub keep_comments: bool,
 }

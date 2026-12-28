@@ -1,81 +1,45 @@
-//! Rust port of `python_example/collect.py`.
-//!
-//! Flattens a LaTeX article with `latexpand` and collects everything it
-//! references (figures, local `.sty` packages, bibliography `.bib`/`.bbl`)
-//! into a self-contained submission bundle, rewriting relative paths that
-//! would otherwise climb out of the output directory.
+//! Collects everything an expanded article references (figures, local `.sty`
+//! packages, bibliography `.bib`/`.bbl`) into a self-contained submission
+//! bundle, rewriting relative paths that would otherwise climb out of the
+//! output directory.
 
 use std::fs;
 use std::path::Path;
-use std::process::Command;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 
 use crate::commands::CommandKind;
-use crate::scanner::{find_commands, Command as LatexCommand};
+use crate::scanner::{find_commands, Command};
 
-/// Run `latexpand` against `input_path`, from within its parent directory.
-///
-/// latexpand resolves `\input`/`\include` relative to its CWD, not the
-/// location of the file being processed, so it must be run from there.
-///
-/// `input_path` must already be an absolute/canonical path with a
-/// non-empty parent directory (see `main::resolve_paths`).
-pub fn call_latexpand(input_path: &Path) -> Result<String> {
-    let file_name = input_path
-        .file_name()
-        .with_context(|| format!("{} has no file name", input_path.display()))?;
-
-    let input_dir = input_path
-        .parent()
-        .with_context(|| format!("{} has no parent directory", input_path.display()))?;
-
-    let output = Command::new("latexpand")
-        .arg(file_name)
-        .current_dir(input_dir)
-        .output()
-        .context("failed to spawn `latexpand` - is it installed and on PATH?")?;
-
-    if !output.status.success() {
-        bail!(
-            "latexpand exited with {}: {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-
-    Ok(String::from_utf8(output.stdout)?)
-}
-
-pub fn save_to_file(output: &str, path: &Path) -> Result<()> {
+pub fn save_to_file(output: &[u8], path: &Path) -> Result<()> {
     fs::write(path, output).with_context(|| format!("failed to write {}", path.display()))
 }
 
 /// Replace the argument of every command of the given kind with the text
 /// returned by `rewrite`. `None` leaves the command as it is.
 fn rewrite_arguments(
-    tex_source: &str,
+    tex_source: &[u8],
     kind: CommandKind,
     mut rewrite: impl FnMut(&str) -> Option<String>,
-) -> String {
-    let mut output = String::with_capacity(tex_source.len());
+) -> Vec<u8> {
+    let mut output = Vec::with_capacity(tex_source.len());
     let mut copied_until = 0;
-    for command in find_commands(tex_source.as_bytes()) {
+    for command in find_commands(tex_source) {
         if command.known.kind != kind {
             continue;
         }
         if let Some(replacement) = rewrite(&argument_text(&command, tex_source)) {
-            output.push_str(&tex_source[copied_until..command.argument.start]);
-            output.push_str(&replacement);
+            output.extend(&tex_source[copied_until..command.argument.start]);
+            output.extend(replacement.as_bytes());
             copied_until = command.argument.end;
         }
     }
-    output.push_str(&tex_source[copied_until..]);
+    output.extend(&tex_source[copied_until..]);
     output
 }
 
-fn argument_text(command: &LatexCommand, tex_source: &str) -> String {
-    String::from_utf8_lossy(&command.argument_text(tex_source.as_bytes())).into_owned()
+fn argument_text(command: &Command, tex_source: &[u8]) -> String {
+    String::from_utf8_lossy(&command.argument_text(tex_source)).into_owned()
 }
 
 /// Copy a single `\`-escaped relative path referenced from `input_dir` into
@@ -119,7 +83,7 @@ fn relocate_relative_file(raw_path: &str, input_dir: &Path, output_dir: &Path) -
 /// Copy every `\includegraphics` target referenced in `tex_source` from
 /// `input_dir` into `output_dir`, rewriting paths so they no longer climb
 /// out of `output_dir`.
-pub fn collect_media_files(tex_source: &str, input_dir: &Path, output_dir: &Path) -> String {
+pub fn collect_media_files(tex_source: &[u8], input_dir: &Path, output_dir: &Path) -> Vec<u8> {
     let mut copied = 0u32;
     let mut warned = 0u32;
 
@@ -139,10 +103,10 @@ pub fn collect_media_files(tex_source: &str, input_dir: &Path, output_dir: &Path
 /// Copy any local `.sty` file referenced via `\usepackage{...}` that lives
 /// alongside the main .tex file into `output_dir`. Package names don't
 /// encode a path, so no text rewriting is needed.
-pub fn copy_local_packages(tex_source: &str, input_dir: &Path, output_dir: &Path) -> String {
+pub fn copy_local_packages(tex_source: &[u8], input_dir: &Path, output_dir: &Path) -> Vec<u8> {
     let mut copied: Vec<String> = Vec::new();
 
-    for command in find_commands(tex_source.as_bytes()) {
+    for command in find_commands(tex_source) {
         if command.known.kind != CommandKind::Package {
             continue;
         }
@@ -171,7 +135,7 @@ pub fn copy_local_packages(tex_source: &str, input_dir: &Path, output_dir: &Path
         copied.len()
     );
 
-    tex_source.to_string()
+    tex_source.to_vec()
 }
 
 /// Copy any locally-resolvable `\bibliography{...}` entries (e.g.
@@ -179,7 +143,7 @@ pub fn copy_local_packages(tex_source: &str, input_dir: &Path, output_dir: &Path
 /// distribution-provided entries (e.g. `IEEEabrv`) untouched. Also copies
 /// the already-built `<input stem>.bbl`, renamed to match the output stem,
 /// so the bibliography compiles without re-running bibtex.
-pub fn copy_bibliography(tex_source: &str, input_path: &Path, output_path: &Path) -> String {
+pub fn copy_bibliography(tex_source: &[u8], input_path: &Path, output_path: &Path) -> Vec<u8> {
     let input_dir = input_path.parent().unwrap_or_else(|| Path::new("."));
     let output_dir = output_path.parent().unwrap_or_else(|| Path::new("."));
 
@@ -272,7 +236,7 @@ mod filesystem_tests {
 
         let relocated = relocate_relative_file(r"shap\_bar.pdf", &input_dir, &output_dir);
 
-        // The returned path text keeps the LaTeX escape, matching collect.py.
+        // The returned path text keeps the LaTeX escape.
         assert_eq!(relocated.as_deref(), Some(r"shap\_bar.pdf"));
         assert!(output_dir.join("shap_bar.pdf").is_file());
     }
@@ -303,12 +267,12 @@ mod filesystem_tests {
         fs::create_dir_all(root.join("figures")).unwrap();
         fs::write(root.join("figures/plot.png"), b"png-bytes").unwrap();
 
-        let source = r"before \includegraphics[width=\linewidth]{../figures/plot.png} after";
+        let source = br"before \includegraphics[width=\linewidth]{../figures/plot.png} after";
         let rewritten = collect_media_files(source, &input_dir, &output_dir);
 
         assert_eq!(
             rewritten,
-            r"before \includegraphics[width=\linewidth]{figures/plot.png} after"
+            br"before \includegraphics[width=\linewidth]{figures/plot.png} after"
         );
         assert!(output_dir.join("figures/plot.png").is_file());
     }
@@ -323,7 +287,7 @@ mod filesystem_tests {
         fs::create_dir_all(&output_dir).unwrap();
         fs::write(input_dir.join("arxiv.sty"), b"sty-bytes").unwrap();
 
-        let source = r"\usepackage{arxiv}";
+        let source = br"\usepackage{arxiv}";
         let unchanged = copy_local_packages(source, &input_dir, &output_dir);
 
         assert_eq!(unchanged, source);
@@ -346,10 +310,10 @@ mod filesystem_tests {
         let input_path = input_dir.join("main.tex");
         let output_path = output_dir.join("collected.tex");
 
-        let source = r"\bibliography{../sources}";
+        let source = br"\bibliography{../sources}";
         let rewritten = copy_bibliography(source, &input_path, &output_path);
 
-        assert_eq!(rewritten, r"\bibliography{sources}");
+        assert_eq!(rewritten, br"\bibliography{sources}");
         assert!(output_dir.join("sources.bib").is_file());
         assert!(output_dir.join("collected.bbl").is_file());
     }
@@ -362,6 +326,7 @@ mod text_tests {
     use super::*;
 
     fn unchanged_by_all_collectors(source: &str) {
+        let source = source.as_bytes();
         let input = Path::new("does-not-exist/main.tex");
         let output = Path::new("does-not-exist-either/collected.tex");
         let input_dir = input.parent().unwrap();
@@ -383,7 +348,7 @@ mod text_tests {
     #[test]
     fn commands_in_comments_are_ignored() {
         // Cargo.toml exists, so it would be copied if the comment were read.
-        let source = "% \\includegraphics{Cargo.toml}";
+        let source = b"% \\includegraphics{Cargo.toml}";
         let output_dir = Path::new("does-not-exist-either");
         assert_eq!(
             collect_media_files(source, Path::new("."), output_dir),
